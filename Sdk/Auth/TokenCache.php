@@ -302,7 +302,7 @@ class TokenCache
      * Verified 2026-07-01: dev API returns 401 for invalid/missing tokens;
      * 403 is included as a hedge in case revoked tokens are rejected there.
      */
-    private static function isUnauthorized(ApiException|AuthException $e): bool
+    public static function isUnauthorized(ApiException|AuthException $e): bool
     {
         return in_array($e->statusCode, [401, 403], true);
     }

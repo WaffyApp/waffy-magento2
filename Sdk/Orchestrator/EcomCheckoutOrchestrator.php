@@ -14,12 +14,17 @@ use Waffy\Ecommerce\Auth\TokenCache;
 use Waffy\Ecommerce\Config\AuthMode;
 use Waffy\Ecommerce\Contract\ProgressReporter;
 use Waffy\Ecommerce\Contract\TokenStore;
+use Waffy\Ecommerce\Dto\CheckoutOutcome;
+use Waffy\Ecommerce\Dto\CheckoutProgress;
 use Waffy\Ecommerce\Dto\CheckoutRequest;
 use Waffy\Ecommerce\Dto\CheckoutResult;
+use Waffy\Ecommerce\Dto\CheckoutStatus;
 use Waffy\Ecommerce\Dto\PreparedContract;
 use Waffy\Ecommerce\Exception\ApiException;
 use Waffy\Ecommerce\Exception\AuthException;
 use Waffy\Ecommerce\Exception\NotImplementedException;
+use Waffy\Ecommerce\Exception\WaffyException;
+use Waffy\Ecommerce\Http\RetryPolicy;
 use Waffy\Ecommerce\Http\WaffyHttp;
 use Waffy\Ecommerce\Progress\CheckoutStep;
 use Waffy\Ecommerce\Progress\ProgressTracker;
@@ -69,6 +74,17 @@ use Waffy\Ecommerce\Progress\ProgressTracker;
  * The two branches are independent, so a platform can run them in parallel
  * (e.g. as separate browser requests) while the buyer types the code.
  *
+ * Or in one call, OTP included: checkout() runs everything it can and stops
+ * with OtpRequired when the buyer must type a code; call it again with the
+ * code and the returned progress. See checkout().
+ *
+ * Failures and retries: every request already retries what is safe to retry
+ * (see Http\RetryPolicy), and a 401/403 fetches a fresh token and repeats only
+ * the call that failed. A step that still fails leaves a CheckoutProgress on
+ * the exception ($e->checkoutProgress); passing it back to checkout() or
+ * prepareContract() repeats only the failed step and the ones after it, so a
+ * contract that was already created is reused.
+ *
  * Where everything else lives:
  *   - $tokens    (Auth\TokenCache)   — cached tokens, warmMerchantTokens(), ensureCustomerToken()
  *   - $auth      (Api\AuthApi)       — steps 1a–3 and 8, one call each; AuthApi::detectAuthMode()
@@ -99,6 +115,9 @@ class EcomCheckoutOrchestrator
      * @param AuthMode $authMode  Which identity stack this organization is on.
      *                            Defaults to Legacy, so an existing caller that does
      *                            not set it behaves exactly as before.
+     * @param RetryPolicy|null $retryPolicy When to send a failed request again.
+     *                            Defaults to two retries of what is safe to
+     *                            repeat; RetryPolicy::none() turns retries off.
      *
      * @throws AuthException When $authMode is Keycloak and $idBaseUrl is empty.
      */
@@ -110,6 +129,7 @@ class EcomCheckoutOrchestrator
         ?ProgressReporter $progress = null,
         string $idBaseUrl = '',
         AuthMode $authMode = AuthMode::Legacy,
+        ?RetryPolicy $retryPolicy = null,
     ) {
         if ($authMode === AuthMode::Keycloak && $idBaseUrl === '') {
             throw new AuthException('EcomCheckoutOrchestrator: idBaseUrl is required when authMode is keycloak.');
@@ -125,6 +145,7 @@ class EcomCheckoutOrchestrator
             ]),
             $idBaseUrl,
             $authMode,
+            $retryPolicy ?? new RetryPolicy(),
         );
 
         $this->isKeycloak = $http->isKeycloak();
@@ -166,7 +187,9 @@ class EcomCheckoutOrchestrator
      * the buyer's consent is required it stops, before any contract is created,
      * and the platform has to use the step-by-step calls instead.
      *
-     * Retries once with fresh tokens if Waffy rejects a cached one (401/403).
+     * If Waffy rejects a cached token (401/403), a fresh one is fetched and
+     * only that call is repeated, so a contract is never created twice.
+     * checkout() does the same flow and also handles the buyer's OTP.
      *
      * @throws AuthException  on credential / sign-up / customer-login failure,
      *                        or when a Waffy ID buyer's consent is required
@@ -174,9 +197,90 @@ class EcomCheckoutOrchestrator
      */
     public function initiateCheckout(CheckoutRequest $request): CheckoutResult
     {
-        return TokenCache::retryOnUnauthorized(
-            fn (bool $useCache): CheckoutResult => $this->runCheckout($request, $useCache),
-        );
+        return $this->runCheckout($request);
+    }
+
+    /**
+     * The whole checkout in one call, the buyer's OTP included. Call it again
+     * until it is Ready:
+     *
+     *     $outcome = $orchestrator->checkout($request, $progress);
+     *     if ($outcome->needsOtp()) {           // Waffy texted the buyer a code
+     *         save($outcome->progress->toArray());
+     *         return ask the buyer for the code ($outcome->phoneHint);
+     *     }
+     *     redirect to $outcome->result->paymentUrlWithBuyer();
+     *
+     *     // next request, with the code:
+     *     $outcome = $orchestrator->checkout($request, CheckoutProgress::fromArray($saved), otp: $code);
+     *
+     * Order: contract → milestone → parties → payment URL, then the buyer
+     * (link, and the OTP only when Waffy says consent is required), then the
+     * ticket. Steps already in $progress are skipped. The ticket is fetched
+     * fresh on every Ready, as it lives about five minutes.
+     *
+     * Failures: each request retries what is safe to retry, and a 401/403
+     * repeats only that call with a fresh token. A step that still fails
+     * throws with $e->checkoutProgress set; pass it back to resume. Only a
+     * failed Create contract creates a contract again. A wrong code throws
+     * AuthException with the progress kept, so the buyer can type it again.
+     *
+     * $progress is updated in place as steps succeed.
+     *
+     * @param string|null $otp       The code the buyer typed, on the call after OtpRequired.
+     * @param bool        $resendOtp Send a new code (e.g. the buyer pressed "resend").
+     *
+     * @throws AuthException On credentials, sign-up, OTP and ticket failures.
+     * @throws ApiException  On contract API failures.
+     */
+    public function checkout(
+        CheckoutRequest $request,
+        ?CheckoutProgress $progress = null,
+        ?string $otp = null,
+        bool $resendOtp = false,
+    ): CheckoutOutcome {
+        $progress ??= new CheckoutProgress();
+
+        try {
+            // ── The contract (each step skipped when already done) ──────────
+            $contract = $this->prepareContract($request, $progress);
+            if ($progress->paymentUrl === null) {
+                $progress->paymentUrl = $this->startPayment($request, $contract);
+            }
+
+            // ── The buyer ────────────────────────────────────────────────────
+            if (!$progress->consentDone) {
+                $waiting = $this->settleBuyer($request, $progress, $otp, $resendOtp);
+                if ($waiting !== null) {
+                    return $waiting;
+                }
+            }
+
+            // ── Ready ────────────────────────────────────────────────────────
+            if (!$this->isKeycloak) {
+                return new CheckoutOutcome(
+                    CheckoutStatus::Ready,
+                    $progress,
+                    new CheckoutResult(
+                        paymentUrl: $progress->paymentUrl,
+                        customerToken: (string) $progress->customerToken,
+                        contractId: $contract->contractId,
+                        milestoneId: $contract->milestoneId,
+                    ),
+                );
+            }
+
+            $ticket = $this->paymentTicket($request, $contract, $progress->paymentUrl);
+
+            return new CheckoutOutcome(
+                CheckoutStatus::Ready,
+                $progress,
+                CheckoutResult::withTicket($contract, $progress->paymentUrl, $ticket, $progress->consent),
+            );
+        } catch (WaffyException $e) {
+            $e->checkoutProgress ??= $progress;
+            throw $e;
+        }
     }
 
     /**
@@ -186,16 +290,30 @@ class EcomCheckoutOrchestrator
      * Persist the result against the order; startPayment(), paymentTicket()
      * and discardContract() take it back.
      *
+     * Pass a CheckoutProgress to make it resumable: it is filled in after each
+     * of the three steps, and steps already in it are skipped. If Add parties
+     * fails, the next call with the same progress only adds the parties; the
+     * contract and milestone are reused. A 401/403 repeats only the failed
+     * step with a fresh token. Without a progress, it behaves as before.
+     *
      * @throws AuthException
-     * @throws ApiException
+     * @throws ApiException  With $e->checkoutProgress set to what succeeded.
      */
-    public function prepareContract(CheckoutRequest $request): PreparedContract
+    public function prepareContract(CheckoutRequest $request, ?CheckoutProgress $progress = null): PreparedContract
     {
-        return TokenCache::retryOnUnauthorized(function (bool $useCache) use ($request): PreparedContract {
-            $merchantToken = $this->merchantToken($request, $useCache);
+        $progress ??= new CheckoutProgress();
+        if ($progress->contract !== null && $progress->partiesAdded) {
+            return $progress->contract;
+        }
 
-            return $this->runPrepareContract($merchantToken, $request);
-        });
+        try {
+            $merchantToken = $this->merchantToken($request, true);
+
+            return $this->runPrepareContract($merchantToken, $request, $progress);
+        } catch (WaffyException $e) {
+            $e->checkoutProgress ??= $progress;
+            throw $e;
+        }
     }
 
     /**
@@ -277,16 +395,16 @@ class EcomCheckoutOrchestrator
      * @throws AuthException
      * @throws ApiException
      */
-    private function runCheckout(CheckoutRequest $request, bool $useCachedTokens): CheckoutResult
+    private function runCheckout(CheckoutRequest $request): CheckoutResult
     {
         // ── Step 1: app token + merchant token (served from cache when still valid) ─
         $appToken = $this->tokens->ensureAppToken(
             $request->clientId,
             $request->clientSecret,
-            $useCachedTokens,
+            true,
         );
 
-        $merchantToken = $this->merchantToken($request, $useCachedTokens);
+        $merchantToken = $this->merchantToken($request, true);
 
         // ── Steps 2–3: the buyer ────────────────────────────────────────────
         // Legacy mints the buyer's token here and carries it to the payment page.
@@ -303,7 +421,13 @@ class EcomCheckoutOrchestrator
         if ($this->isKeycloak) {
             $registration = $this->progress->tracked(
                 CheckoutStep::CustomerSignUp,
-                fn () => $this->partner->registerCustomer($appToken, $request->customer, $request->consentMethod),
+                function () use (&$appToken, $request) {
+                    return $this->withAppToken(
+                        $request,
+                        $appToken,
+                        fn (string $token) => $this->partner->registerCustomer($token, $request->customer, $request->consentMethod),
+                    );
+                },
             );
             if ($registration->consentRequired()) {
                 throw new AuthException(
@@ -313,19 +437,17 @@ class EcomCheckoutOrchestrator
             }
             $consent = $registration->consent;
         } else {
-            $customerToken = $this->tokens->ensureCustomerToken(
-                $request->clientId,
-                $request->clientSecret,
-                $request->customer,
-                appToken: $appToken,
-                useCache: $useCachedTokens,
-            );
+            $customerToken = $this->legacyCustomerToken($request, $appToken);
         }
 
         // ── Steps 4–7: the contract itself ──────────────────────────────────
         // Never cacheable: every order is a new contract, so these always run.
-        $contract   = $this->runPrepareContract($merchantToken, $request);
-        $paymentUrl = $this->runStartPayment($merchantToken, $request, $contract);
+        $contract   = $this->runPrepareContract($merchantToken, $request, new CheckoutProgress());
+        $paymentUrl = $this->withMerchantToken(
+            $request,
+            $merchantToken,
+            fn (string $token): string => $this->runStartPayment($token, $request, $contract),
+        );
 
         if (!$this->isKeycloak) {
             return new CheckoutResult(
@@ -345,31 +467,194 @@ class EcomCheckoutOrchestrator
         );
     }
 
-    /** Steps 4–6 on a merchant token the caller already holds. */
-    private function runPrepareContract(string $merchantToken, CheckoutRequest $request): PreparedContract
+    /**
+     * Steps 4–6 on a merchant token the caller already holds, skipping what
+     * $progress already has and recording each step there as it succeeds.
+     * A 401/403 refreshes the token (for the remaining steps too) and repeats
+     * only the step that failed.
+     */
+    private function runPrepareContract(string $merchantToken, CheckoutRequest $request, CheckoutProgress $progress): PreparedContract
     {
-        $contractId = $this->progress->tracked(
-            CheckoutStep::CreateContract,
-            fn (): string => $this->contracts->createContract($merchantToken, $request->product),
-        );
+        if ($progress->contractId === null) {
+            $progress->contractId = $this->progress->tracked(
+                CheckoutStep::CreateContract,
+                function () use (&$merchantToken, $request): string {
+                    return $this->withMerchantToken(
+                        $request,
+                        $merchantToken,
+                        fn (string $token): string => $this->contracts->createContract($token, $request->product),
+                    );
+                },
+            );
+        }
 
-        $contract = $this->progress->tracked(
-            CheckoutStep::CreateMilestone,
-            fn (): PreparedContract => $this->contracts->createMilestone($merchantToken, $contractId, $request->product, $request->milestone),
-        );
+        if ($progress->contract === null) {
+            $contractId         = $progress->contractId;
+            $progress->contract = $this->progress->tracked(
+                CheckoutStep::CreateMilestone,
+                function () use (&$merchantToken, $request, $contractId): PreparedContract {
+                    return $this->withMerchantToken(
+                        $request,
+                        $merchantToken,
+                        fn (string $token): PreparedContract => $this->contracts->createMilestone($token, $contractId, $request->product, $request->milestone),
+                    );
+                },
+            );
+        }
 
-        $this->progress->tracked(
-            CheckoutStep::AddParties,
-            // addParties() returns nothing; the closure yields a value so the
-            // generic tracked() helper has something to hand back.
-            function () use ($merchantToken, $contract, $request): bool {
-                $this->contracts->addParties($merchantToken, $contract->contractId, $contract->milestoneId, $request->parties);
+        $contract = $progress->contract;
+        if (!$progress->partiesAdded) {
+            $this->progress->tracked(
+                CheckoutStep::AddParties,
+                // addParties() returns nothing; the closure yields a value so the
+                // generic tracked() helper has something to hand back.
+                function () use (&$merchantToken, $contract, $request): bool {
+                    $this->withMerchantToken(
+                        $request,
+                        $merchantToken,
+                        function (string $token) use ($contract, $request): bool {
+                            $this->contracts->addParties($token, $contract->contractId, $contract->milestoneId, $request->parties);
 
-                return true;
-            },
-        );
+                            return true;
+                        },
+                    );
+
+                    return true;
+                },
+            );
+            $progress->partiesAdded = true;
+        }
 
         return $contract;
+    }
+
+    /**
+     * The buyer half of checkout(): the legacy customer token, or on Waffy ID
+     * the link and, when consent is required, the OTP. Returns an OtpRequired
+     * outcome when it has to wait for the code, null when consent is settled.
+     */
+    private function settleBuyer(
+        CheckoutRequest $request,
+        CheckoutProgress $progress,
+        ?string $otp,
+        bool $resendOtp,
+    ): ?CheckoutOutcome {
+        if (!$this->isKeycloak) {
+            $appToken                = $this->tokens->ensureAppToken($request->clientId, $request->clientSecret, true);
+            $progress->customerToken = $this->legacyCustomerToken($request, $appToken);
+            $progress->consentDone   = true;
+
+            return null;
+        }
+
+        if (!$progress->customerLinked) {
+            // No consentMethod here: it would make Waffy text the buyer itself,
+            // on top of the OTP sent below.
+            $registration              = $this->partner->prepareCustomer($request->clientId, $request->clientSecret, $request->customer);
+            $progress->customerLinked  = true;
+            $progress->consentRequired = $registration->consentRequired();
+            $progress->consent         = $registration->consent;
+        }
+
+        if (!$progress->consentRequired) {
+            $progress->consentDone = true;
+
+            return null;
+        }
+
+        $phone = $request->customer->phoneNumber;
+
+        if ($otp !== null && trim($otp) !== '' && !$resendOtp) {
+            $this->partner->verifyOtp($request->clientId, $request->clientSecret, $phone, trim($otp), $request->customer);
+            $progress->consentDone = true;
+
+            return null;
+        }
+
+        if (!$progress->otpSent || $resendOtp) {
+            $sent = $this->partner->sendOtp($request->clientId, $request->clientSecret, $phone);
+            if (!$sent->sent) {
+                throw new AuthException(
+                    'Waffy could not send the verification code' . ($sent->reason !== null ? ': ' . $sent->reason : '.'),
+                );
+            }
+            $progress->otpSent = true;
+        }
+
+        return new CheckoutOutcome(
+            CheckoutStatus::OtpRequired,
+            $progress,
+            phoneHint: '•••• ' . substr($phone, -3),
+        );
+    }
+
+    /**
+     * Run $call with the merchant token; on a 401/403 fetch a fresh one (kept
+     * in $merchantToken for later steps) and repeat $call once.
+     *
+     * @template T
+     * @param callable(string): T $call
+     * @return T
+     */
+    private function withMerchantToken(CheckoutRequest $request, string &$merchantToken, callable $call): mixed
+    {
+        try {
+            return $call($merchantToken);
+        } catch (ApiException|AuthException $e) {
+            if (!TokenCache::isUnauthorized($e)) {
+                throw $e;
+            }
+            $merchantToken = $this->merchantToken($request, false);
+
+            return $call($merchantToken);
+        }
+    }
+
+    /**
+     * Same as withMerchantToken() for the app (Waffy ID: organization) token.
+     *
+     * @template T
+     * @param callable(string): T $call
+     * @return T
+     */
+    private function withAppToken(CheckoutRequest $request, string &$appToken, callable $call): mixed
+    {
+        try {
+            return $call($appToken);
+        } catch (ApiException|AuthException $e) {
+            if (!TokenCache::isUnauthorized($e)) {
+                throw $e;
+            }
+            $appToken = $this->tokens->ensureAppToken($request->clientId, $request->clientSecret, false);
+
+            return $call($appToken);
+        }
+    }
+
+    /** The legacy buyer token, re-minted with a fresh app token on a 401/403. */
+    private function legacyCustomerToken(CheckoutRequest $request, string $appToken): string
+    {
+        try {
+            return $this->tokens->ensureCustomerToken(
+                $request->clientId,
+                $request->clientSecret,
+                $request->customer,
+                appToken: $appToken,
+                useCache: true,
+            );
+        } catch (ApiException|AuthException $e) {
+            if (!TokenCache::isUnauthorized($e)) {
+                throw $e;
+            }
+
+            return $this->tokens->ensureCustomerToken(
+                $request->clientId,
+                $request->clientSecret,
+                $request->customer,
+                appToken: $this->tokens->ensureAppToken($request->clientId, $request->clientSecret, false),
+                useCache: false,
+            );
+        }
     }
 
     /** Step 7 on a merchant token the caller already holds. */

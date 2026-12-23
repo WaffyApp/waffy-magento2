@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Waffy\Ecommerce\Exception;
 
 use RuntimeException;
+use Waffy\Ecommerce\Dto\CheckoutProgress;
 
 /**
  * Base class for every exception thrown by the Waffy SDK. Catch this in
@@ -12,6 +13,12 @@ use RuntimeException;
  */
 class WaffyException extends RuntimeException
 {
+    /**
+     * Set when the failure came out of checkout() or prepareContract(): what
+     * had already succeeded. Pass it back to resume from the failed step.
+     */
+    public ?CheckoutProgress $checkoutProgress = null;
+
     /**
      * The decoded Waffy backend response body, when the failure carried one.
      * Subclasses that capture it (ApiException, AuthException) override this.

@@ -9,8 +9,8 @@ Make the change in `waffy-ecom-sdk-php`, commit it there, then run
 `dev/sync-sdk.sh` to regenerate this folder.
 
 - Source: https://github.com/WaffyApp/waffy-ecom-sdk-php
-- Synced from: `v0.5.2` (commit `2652bc5`)
-- Synced on: 2026-10-29
+- Synced from: `v0.5.2-8-g72834c1` (commit `72834c1`)
+- Synced on: 2026-12-23
 - Namespace: `Waffy\Ecommerce\` (unchanged — mapped via this module's
   `composer.json` psr-4 autoload, so all `use` statements work unmodified)
 - Transform: none. This is a byte-for-byte copy of the SDK `src/`. If Magento

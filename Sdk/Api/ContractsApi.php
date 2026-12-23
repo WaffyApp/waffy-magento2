@@ -69,6 +69,8 @@ class ContractsApi
      */
     public function createContract(string $merchantToken, ProductInfo $product): string
     {
+        // Not repeatable: a second POST creates a second contract. A request
+        // that never reached Waffy, or that it rejected (503/429), is still retried.
         $response = $this->http->apiPost($merchantToken, '/api/external/contracts', [
             'type'       => 'COMPLEX_CONTRACT',
             'senderRole' => 'PROVIDER',
@@ -124,6 +126,8 @@ class ContractsApi
             );
         }
 
+        // Not repeatable after an unknown outcome until Waffy confirms a second
+        // PATCH does not add a second milestone (04-open-questions.md).
         $response = $this->http->apiPatch(
             $merchantToken,
             '/api/external/contracts/' . $contractId . '/milestones',
@@ -164,6 +168,8 @@ class ContractsApi
                     $milestoneId => array_map(static fn (Party $p) => $p->toArray(), $parties),
                 ],
             ],
+            // The same parties again leave the contract as it was.
+            repeatable: true,
         );
     }
 

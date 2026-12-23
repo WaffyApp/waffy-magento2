@@ -63,7 +63,7 @@ class ClientsApi
                     $useCache,
                 );
                 $path = '/api/clients/' . $clientId;
-                $this->http->patchJson($merchantToken, $this->http->authUrl($path), $path, ['webhookUrl' => $webhookUrl]);
+                $this->http->patchJson($merchantToken, $this->http->authUrl($path), $path, ['webhookUrl' => $webhookUrl], repeatable: true);
             },
         );
     }

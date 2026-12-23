@@ -125,9 +125,10 @@ class PartnerApi
         $data = $this->withOrgToken(
             $clientId,
             $clientSecret,
+            // Not repeatable: a second attempt texts the buyer a second code.
             fn (string $orgToken): array => $this->http->partnerPost($orgToken, '/otp/send', 'Waffy OTP send failed', [
                 'phoneNumber' => $phoneNumber,
-            ]),
+            ], repeatable: false),
         );
 
         return OtpSendResult::fromResponse($data);
@@ -192,9 +193,10 @@ class PartnerApi
         $data = $this->withOrgToken(
             $clientId,
             $clientSecret,
+            // Not repeatable: a second attempt texts the buyer a second link.
             fn (string $orgToken): array => $this->http->partnerPost($orgToken, '/consent/send', 'Waffy consent link send failed', [
                 'phoneNumber' => $phoneNumber,
-            ]),
+            ], repeatable: false),
         );
 
         return ConsentLinkResult::fromResponse($data);

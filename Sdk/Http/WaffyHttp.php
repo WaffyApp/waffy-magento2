@@ -29,13 +29,18 @@ class WaffyHttp
     /**
      * @param string $idBaseUrl Waffy ID (Keycloak) host; '' for a legacy organization.
      */
+    private readonly RetryPolicy $retry;
+
     public function __construct(
         private readonly string $authBaseUrl,
         private readonly string $apiBaseUrl,
         private readonly ClientInterface $http,
         private readonly string $idBaseUrl = '',
         public readonly AuthMode $authMode = AuthMode::Legacy,
+        ?RetryPolicy $retry = null,
     ) {
+        // Not an object default: Magento's di:compile cannot export one.
+        $this->retry = $retry ?? new RetryPolicy();
     }
 
     /** True when this organization talks to Waffy ID rather than the legacy auth host. */
@@ -48,29 +53,56 @@ class WaffyHttp
      * Send a request with caller-built Guzzle options — for the OAuth grants,
      * whose form bodies and Basic auth do not fit the JSON helpers below.
      *
+     * Retried under the RetryPolicy. $repeatable says whether sending it twice
+     * is harmless (true for every token grant and GET).
+     *
      * @param array<string, mixed> $options
      * @throws GuzzleException
      */
-    public function request(string $method, string $url, array $options): ResponseInterface
+    public function request(string $method, string $url, array $options, bool $repeatable = true): ResponseInterface
     {
-        return $this->http->request($method, $url, $options);
+        return $this->send($method, $url, $options, $repeatable);
+    }
+
+    /**
+     * One request, sent again while the RetryPolicy allows it. Successful
+     * requests are sent exactly once, unchanged.
+     *
+     * @param array<string, mixed> $options
+     * @throws GuzzleException The last error once retries are exhausted or not allowed.
+     */
+    private function send(string $method, string $url, array $options, bool $repeatable): ResponseInterface
+    {
+        for ($retry = 1; ; $retry++) {
+            try {
+                return $this->http->request($method, $url, $options);
+            } catch (GuzzleException $e) {
+                $delay = $this->retry->delayBefore($retry, $e, $repeatable);
+                if ($delay === null) {
+                    throw $e;
+                }
+                $this->retry->wait($delay);
+            }
+        }
     }
 
     /**
      * @param array<string, mixed> $body
+     * @param bool $repeatable False (the default) for a POST that creates
+     *                         something, so an unknown outcome is not repeated.
      * @return array<string, mixed>
      */
-    public function apiPost(string $token, string $path, array $body): array
+    public function apiPost(string $token, string $path, array $body, bool $repeatable = false): array
     {
         try {
-            $response = $this->http->request('POST', $this->apiUrl($path), [
+            $response = $this->send('POST', $this->apiUrl($path), [
                 'headers' => [
                     'Authorization' => 'Bearer ' . $token,
                     'Content-Type'  => 'application/json',
                     'Accept'        => 'application/json',
                 ],
                 'json' => $body,
-            ]);
+            ], $repeatable);
         } catch (BadResponseException $e) {
             throw new ApiException(
                 'Waffy API POST ' . $path . ' failed: ' . $e->getMessage(),
@@ -87,11 +119,12 @@ class WaffyHttp
 
     /**
      * @param array<string, mixed> $body
+     * @param bool $repeatable Whether applying the same PATCH twice is harmless.
      * @return array<string, mixed>
      */
-    public function apiPatch(string $token, string $path, array $body): array
+    public function apiPatch(string $token, string $path, array $body, bool $repeatable = false): array
     {
-        return $this->patchJson($token, $this->apiUrl($path), $path, $body);
+        return $this->patchJson($token, $this->apiUrl($path), $path, $body, $repeatable);
     }
 
     /**
@@ -101,17 +134,17 @@ class WaffyHttp
      * @param array<string, mixed> $body
      * @return array<string, mixed>
      */
-    public function patchJson(string $token, string $url, string $path, array $body): array
+    public function patchJson(string $token, string $url, string $path, array $body, bool $repeatable = false): array
     {
         try {
-            $response = $this->http->request('PATCH', $url, [
+            $response = $this->send('PATCH', $url, [
                 'headers' => [
                     'Authorization' => 'Bearer ' . $token,
                     'Content-Type'  => 'application/json',
                     'Accept'        => 'application/json',
                 ],
                 'json' => $body,
-            ]);
+            ], $repeatable);
         } catch (BadResponseException $e) {
             throw new ApiException(
                 'Waffy API PATCH ' . $path . ' failed: ' . $e->getMessage(),
@@ -130,19 +163,21 @@ class WaffyHttp
      * POST a JSON body to a Waffy ID partner endpoint (`/customers`, `/otp/send`, …).
      *
      * @param array<string, mixed> $body
+     * @param bool $repeatable False for a call with a side effect the buyer
+     *                         notices twice, e.g. sending an SMS.
      * @return array<string, mixed>
      */
-    public function partnerPost(string $orgToken, string $path, string $context, array $body): array
+    public function partnerPost(string $orgToken, string $path, string $context, array $body, bool $repeatable = true): array
     {
         try {
-            $response = $this->http->request('POST', $this->partnerUrl($path), [
+            $response = $this->send('POST', $this->partnerUrl($path), [
                 'headers' => [
                     'Authorization' => 'Bearer ' . $orgToken,
                     'Content-Type'  => 'application/json',
                     'Accept'        => 'application/json',
                 ],
                 'json' => $body,
-            ]);
+            ], $repeatable);
         } catch (GuzzleException $e) {
             throw $this->authError($context, $e);
         }
@@ -169,7 +204,7 @@ class WaffyHttp
         }
 
         try {
-            $response = $this->http->request('GET', $this->partnerUrl($path), $options);
+            $response = $this->send('GET', $this->partnerUrl($path), $options, true);
         } catch (GuzzleException $e) {
             throw $this->authError($context, $e);
         }
