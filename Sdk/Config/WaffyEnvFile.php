@@ -24,8 +24,8 @@ use Waffy\Ecommerce\Support\PhoneNumber;
  *   client_secret, org_admin_password        — optional; the portal leaves them empty,
  *                                              so the merchant types them in
  *
- * A host whose name has a `dev` or `stg` label (id-dev, dev-auth, stg-api, …)
- * is a sandbox host; anything else is live. Values for one environment are
+ * A host whose name has a `dev` or `stg` label (id-dev, dev-auth, stg-api, …),
+ * or contains the word `sandbox` (id-sandbox, sandbox-api, …), is a sandbox host; anything else is live. Values for one environment are
  * refused when the merchant selected the other.
  */
 class WaffyEnvFile
@@ -135,10 +135,10 @@ class WaffyEnvFile
 
         $detected = array_values(array_unique(array_map(static fn (Environment $e): string => $e->value, $detected)));
         if (count($detected) > 1) {
-            $errors['environment'] = 'These addresses mix sandbox (dev/stg) and live hosts — use the file of a single environment.';
+            $errors['environment'] = 'These addresses mix sandbox (dev/stg/sandbox) and live hosts — use the file of a single environment.';
         } elseif ($detected !== [] && $detected[0] !== $expected->value) {
             $errors['environment'] = $detected[0] === Environment::Sandbox->value
-                ? 'These are sandbox values (dev/stg hosts) but Live is selected. Switch to Sandbox, or use the live file.'
+                ? 'These are sandbox values (dev/stg/sandbox hosts) but Live is selected. Switch to Sandbox, or use the live file.'
                 : 'These are live values but Sandbox is selected. Switch to Live, or use the sandbox file.';
         }
 
@@ -178,14 +178,17 @@ class WaffyEnvFile
 
     /**
      * Which environment a Waffy host belongs to: Sandbox when any part of its
-     * name is `dev` or `stg` (id-dev, dev-auth, stg-api, api-stg, …), else Live.
+     * name is `dev` or `stg` (id-dev, dev-auth, stg-api, api-stg, …) or the host
+     * contains `sandbox` (id-sandbox, sandbox-api, …), else Live.
      */
     public static function environmentOf(string $url): Environment
     {
         $host   = strtolower((string) parse_url($url, PHP_URL_HOST));
         $labels = preg_split('/[.\-]/', $host) ?: [];
 
-        return array_intersect($labels, ['dev', 'stg']) !== [] ? Environment::Sandbox : Environment::Production;
+        $isSandbox = array_intersect($labels, ['dev', 'stg']) !== [] || str_contains($host, 'sandbox');
+
+        return $isSandbox ? Environment::Sandbox : Environment::Production;
     }
 
     /**
