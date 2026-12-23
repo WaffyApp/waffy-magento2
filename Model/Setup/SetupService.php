@@ -10,6 +10,7 @@ use Waffy\Ecommerce\Config\WaffyEnvFile;
 use Waffy\Ecommerce\Exception\ValidationException;
 use Waffy\Ecommerce\Exception\WaffyException;
 use Waffy\Ecommerce\Webhook\WaffyWebhookIps;
+use Waffy\Payment\Model\CallbackTokens;
 use Waffy\Payment\Model\OrchestratorFactory;
 
 /**
@@ -27,6 +28,7 @@ class SetupService
     public function __construct(
         private readonly OrchestratorFactory $orchestratorFactory,
         private readonly StoreManagerInterface $storeManager,
+        private readonly CallbackTokens $tokens,
     ) {}
 
     /**
@@ -183,6 +185,7 @@ class SetupService
     /** This store's webhook endpoint, which the verify step registers with Waffy. */
     public function webhookUrl(): string
     {
-        return rtrim($this->storeManager->getDefaultStoreView()->getBaseUrl(), '/') . '/waffy/webhook';
+        return rtrim($this->storeManager->getDefaultStoreView()->getBaseUrl(), '/')
+            . '/waffy/webhook/index/token/' . $this->tokens->webhook();
     }
 }

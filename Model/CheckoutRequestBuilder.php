@@ -21,6 +21,7 @@ class CheckoutRequestBuilder
 {
     public function __construct(
         private readonly Config $config,
+        private readonly CallbackTokens $tokens,
     ) {}
 
     /** @throws ValidationException When the order has no usable mobile number. */
@@ -71,7 +72,8 @@ class CheckoutRequestBuilder
             milestone:           MilestoneInfo::inDays(amount: $amount),
             // The PROVIDER is the organization's own Waffy account (org_account_id).
             parties:             Party::escrowSet($phone, $this->config->getOrgAccountId($storeId), $amount),
-            redirectUrl:         $order->getStore()->getBaseUrl() . 'waffy/checkout/return?order_id=' . $order->getIncrementId(),
+            redirectUrl:         $order->getStore()->getBaseUrl() . 'waffy/checkout/return?order_id=' . $order->getIncrementId()
+                . '&token=' . $this->tokens->returnFor((string) $order->getIncrementId()),
             paymentType:         $this->config->getPaymentType($storeId),
         );
     }

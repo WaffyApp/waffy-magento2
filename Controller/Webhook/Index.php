@@ -20,10 +20,11 @@ use Waffy\Ecommerce\Webhook\WaffyWebhookIps;
 use Waffy\Ecommerce\Webhook\OrderAction;
 use Waffy\Ecommerce\Webhook\WebhookIpAllowlist;
 use Waffy\Ecommerce\Webhook\WebhookOutcome;
+use Waffy\Payment\Model\CallbackTokens;
 use Waffy\Payment\Model\Config;
 
 /**
- * POST /waffy/webhook
+ * POST /waffy/webhook/index/token/<hmac>
  *
  * Thin Magento adapter over the SDK webhook logic. Responsibilities kept here
  * are platform glue only: HTTP handling, CSRF bypass, resolving the client IP,
@@ -45,6 +46,7 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
         private readonly OrderCollectionFactory $orderCollectionFactory,
         private readonly OrderRepositoryInterface $orderRepository,
         private readonly Config $config,
+        private readonly CallbackTokens $tokens,
         private readonly RemoteAddress $remoteAddress,
         private readonly LoggerInterface $logger,
     ) {}
@@ -54,6 +56,15 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
         $json = $this->jsonFactory->create();
 
         $clientIp = (string) $this->remoteAddress->getRemoteAddress();
+        // Waffy does not sign webhooks, so the registered URL carries a secret.
+        if (!$this->tokens->isWebhook((string) $this->request->getParam('token', ''))) {
+            $this->logger->warning(
+                'Waffy webhook: missing or wrong URL token. Run the Waffy setup check again to re-register the URL.',
+                ['ip' => $clientIp],
+            );
+            return $json->setHttpResponseCode(403)->setData(['error' => 'Forbidden']);
+        }
+
         // Empty until Waffy publishes its addresses (TBD #11), which allows all.
         $allowed = WaffyWebhookIps::forEnvironment($this->config->getEnvironmentEnum());
         if (!WebhookIpAllowlist::isAllowed($clientIp, $allowed)) {
@@ -71,8 +82,6 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
 
         $this->logger->info('Waffy webhook received.', ['payload' => $payload]);
 
-        // Waffy webhooks are unsigned (confirmed 2026-06-28); origin is checked
-        // via the IP allowlist above.
         try {
             $event = WebhookEvent::fromArray($payload);
         } catch (WebhookException $e) {

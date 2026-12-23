@@ -11,9 +11,10 @@ use Magento\Framework\Controller\Result\RedirectFactory;
 use Magento\Framework\Message\ManagerInterface;
 use Magento\Sales\Model\OrderFactory;
 use Psr\Log\LoggerInterface;
+use Waffy\Payment\Model\CallbackTokens;
 
 /**
- * GET /waffy/checkout/return?order_id=000000001
+ * GET /waffy/checkout/return?order_id=000000001&token=<hmac>
  *
  * Landing page after the buyer returns from the Waffy payment page.
  * Waffy also sends a webhook for definitive order status — this controller
@@ -30,6 +31,7 @@ class ReturnAction implements HttpGetActionInterface
         private readonly ManagerInterface $messageManager,
         private readonly OrderFactory $orderFactory,
         private readonly LoggerInterface $logger,
+        private readonly CallbackTokens $tokens,
     ) {}
 
     public function execute(): \Magento\Framework\Controller\ResultInterface
@@ -43,7 +45,16 @@ class ReturnAction implements HttpGetActionInterface
             $incrementId = substr($incrementId, 0, $pos);
         }
 
-        if ($incrementId === '') {
+        // The token is last in the URL, so it picks up Waffy's "?status=..." too.
+        $token = explode('?', (string) $this->request->getParam('token', ''))[0];
+
+        // Order numbers are guessable: restore an order only for the URL this
+        // store issued, or for the session that placed it.
+        if (
+            $incrementId === ''
+            || (!$this->tokens->isReturnFor($incrementId, $token)
+                && $this->checkoutSession->getLastRealOrderId() !== $incrementId)
+        ) {
             return $this->redirectFactory->create()->setPath('checkout/cart');
         }
 

@@ -1,5 +1,8 @@
 # Waffy Escrow Payment — Installation & Setup Guide
 
+> **Upgrading from 0.7.2 or earlier:** the webhook URL now carries a secret token and the old
+> URL is refused. Run the setup wizard's **Verify** step again to register the new one.
+
 **Extension:** Waffy Escrow Payment for Magento 2
 **Composer package:** `waffy/module-payment`
 **Module name:** `Waffy_Payment`
