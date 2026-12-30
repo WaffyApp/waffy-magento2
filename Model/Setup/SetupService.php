@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Waffy\Payment\Model\Setup;
 
+use Magento\Framework\FlagManager;
 use Magento\Store\Model\StoreManagerInterface;
 use Waffy\Ecommerce\Config\Environment;
 use Waffy\Ecommerce\Config\WaffyEnvFile;
@@ -29,6 +30,7 @@ class SetupService
         private readonly OrchestratorFactory $orchestratorFactory,
         private readonly StoreManagerInterface $storeManager,
         private readonly CallbackTokens $tokens,
+        private readonly FlagManager $flags,
     ) {}
 
     /**
@@ -169,6 +171,7 @@ class SetupService
         $webhookUrl = $this->webhookUrl();
         $attempt('Webhook URL registered with Waffy', $admin, function () use ($orchestrator, $c, $webhookUrl): string {
             $orchestrator->clients->setWebhookUrl($c->clientId, $c->clientSecret, $c->adminUsername, $c->adminPassword, $webhookUrl);
+            $this->flags->saveFlag(self::webhookFlag($c->environment), hash('sha256', $webhookUrl));
 
             return $webhookUrl;
         });
@@ -180,6 +183,17 @@ class SetupService
         ];
 
         return $checks;
+    }
+
+    /** Whether this store's current webhook URL is the one Verify last registered. */
+    public function isWebhookRegistered(Environment $environment): bool
+    {
+        return $this->flags->getFlagData(self::webhookFlag($environment)) === hash('sha256', $this->webhookUrl());
+    }
+
+    private static function webhookFlag(Environment $environment): string
+    {
+        return 'waffy_webhook_url_' . $environment->value;
     }
 
     /** This store's webhook endpoint, which the verify step registers with Waffy. */
